@@ -1,322 +1,316 @@
-import sys
-import gym
-import pylab
-import random
-import numpy as np
+#!/usr/bin/env python3
+"""Deep Q-Network (DQN) for CartPole (EL2805 Lab 2).
+
+The Q-function is approximated by a fully connected network that maps a state to one Q-value per
+action. Training uses experience replay and a target network, following Algorithm 1 of the lab
+sheet. The course provided the skeleton of this file; the epsilon-greedy policy, the Q-learning
+targets, the network/hyper-parameter search and the plots are ours.
+
+Examples::
+
+    python cartpole_dqn.py                              # train until solved (default model)
+    python cartpole_dqn.py --hidden 32 --hidden 32 32 --hidden 32 32 32 --no-check-solve
+    python cartpole_dqn.py --discount 0.95 --learning-rate 0.001 --memory-size 5000
+
+CartPole-v0 counts as solved once the average score over 100 consecutive episodes reaches 195.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
 from collections import deque
-from keras.layers import Dense
-from keras.optimizers import Adam
-from keras.models import Sequential
+from dataclasses import dataclass, field
+from pathlib import Path
 
-EPISODES = 1000 #Maximum number of episodes
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # silence TensorFlow start-up logging
 
-DEFAULT_TOPO = [16]
-TEST_TOPO = [
-    [32,16],
-             ]
+import gymnasium as gym  # noqa: E402
+import keras  # noqa: E402
+import numpy as np  # noqa: E402
 
-#DQN Agent for the Cartpole
-#Q function approximation with NN, experience replay, and target network
+SOLVED_SCORE = 195.0
+SOLVED_WINDOW = 100
+
+
+@dataclass(frozen=True)
+class Hyperparameters:
+    """DQN settings. Values marked *fixed* were not to be changed according to the lab sheet."""
+
+    hidden_layers: tuple[int, ...] = (32, 16)
+    discount_factor: float = 0.98
+    learning_rate: float = 0.001  # 2018: 0.005
+    epsilon: float = 0.02  # fixed
+    batch_size: int = 32  # fixed
+    memory_size: int = 10_000  # 2018: 1000, too small: the agent forgot how failures look
+    train_start: int = 1000  # fixed: replay samples collected before training starts
+    target_update_frequency: int = 5  # in episodes
+
+
 class DQNAgent:
-    #Constructor for the agent (invoked when DQN is first called in main)
-    def __init__(self, state_size, action_size, topo=DEFAULT_TOPO):
-        self.check_solve = True	#If True, stop if you satisfy solution confition
-        self.render = False        #If you want to see Cartpole learning, then change to True
+    """DQN agent: online network, target network and a replay memory of fixed size."""
 
-        #Get size of state and action
+    def __init__(
+        self, state_size: int, action_size: int, hp: Hyperparameters, seed: int | None = None
+    ) -> None:
         self.state_size = state_size
         self.action_size = action_size
-        self.topo = topo
-
-
-        # TODO Set hyper parameters for the DQN. Do not adjust those labeled as Fixed.
-        self.discount_factor = 0.98
-        self.learning_rate = 0.005
-        self.epsilon = 0.02 #Fixed
-        self.batch_size = 32 #Fixed
-        self.memory_size = 1000
-        self.train_start = 1000 #Fixed
-        self.target_update_frequency = 5
-        # ================
-
-
-        #Number of test states for Q value plots
-        self.test_state_no = 10000
-
-        #Create memory buffer using deque
-        self.memory = deque(maxlen=self.memory_size)
-
-        #Create main network and target network (using build_model defined below)
+        self.hp = hp
+        self.rng = np.random.default_rng(seed)
+        self.memory: deque[tuple[np.ndarray, int, float, np.ndarray, bool]] = deque(
+            maxlen=hp.memory_size
+        )
         self.model = self.build_model()
         self.target_model = self.build_model()
-
-        #Initialize target network
         self.update_target_model()
 
-    #Approximate Q function using Neural Network
-    #State is the input and the Q Values are the output.
-
-        #TODO Edit the Neural Network model here
-        #Tip: Consult https://keras.io/getting-started/sequential-model-guide/
-    def build_model(self):
-        model = Sequential()
-        model.add(Dense(self.topo[0], input_dim=self.state_size, activation='relu',
-                        kernel_initializer='he_uniform'))
-
-        if len(self.topo) > 1: # More hidden layers
-            for h_layer in self.topo[1:]:
-                model.add(Dense(h_layer, activation='linear',
-                                kernel_initializer='he_uniform'))
-
-
-        model.add(Dense(self.action_size, activation='linear',
-                        kernel_initializer='he_uniform'))
-        model.summary()
-        model.compile(loss='mse', optimizer=Adam(lr=self.learning_rate))
+    def build_model(self) -> keras.Model:
+        """MLP ``state -> Q(state, .)`` with ReLU hidden layers and a linear output per action."""
+        model = keras.Sequential([keras.Input(shape=(self.state_size,))])
+        for units in self.hp.hidden_layers:
+            model.add(keras.layers.Dense(units, activation="relu", kernel_initializer="he_uniform"))
+        model.add(
+            keras.layers.Dense(
+                self.action_size, activation="linear", kernel_initializer="he_uniform"
+            )
+        )
+        model.compile(
+            loss="mse", optimizer=keras.optimizers.Adam(learning_rate=self.hp.learning_rate)
+        )
         return model
 
-    #After some time interval update the target model to be same with model
-    def update_target_model(self):
+    def update_target_model(self) -> None:
+        """Copy the online weights into the target network (line 14 of Algorithm 1)."""
         self.target_model.set_weights(self.model.get_weights())
 
-    #Get action from model using epsilon-greedy policy
-    def get_action(self, state):
-        #TODO Insert your e-greedy policy code here
-        #Tip 1: Use the random package to generate a random action.
-        #Tip 2: Use keras.model.predict() to compute Q-values from the state.
+    def q_values(self, states: np.ndarray) -> np.ndarray:
+        return np.asarray(self.model.predict_on_batch(states))
 
-        if np.random.binomial(1, self.epsilon) == 1:
-            return random.randrange(self.action_size)
-        else:
-            out = self.model.predict(state)
-            action = np.argmax(out)
-            return action
+    def get_action(self, state: np.ndarray) -> int:
+        """Epsilon-greedy action with respect to the online network (line 3)."""
+        if self.rng.random() < self.hp.epsilon:
+            return int(self.rng.integers(self.action_size))
+        return int(np.argmax(self.q_values(state[None])[0]))
 
-    #Save sample <s,a,r,s'> to the replay memory
-    def append_sample(self, state, action, reward, next_state, done):
-        self.memory.append((state, action, reward, next_state, done)) #Add sample to the end of the list
+    def append_sample(
+        self, state: np.ndarray, action: int, reward: float, next_state: np.ndarray, terminal: bool
+    ) -> None:
+        """Store a transition, dropping the oldest one when the memory is full (line 5)."""
+        self.memory.append((state, action, reward, next_state, terminal))
 
-    #Sample <s,a,r,s'> from replay memory
-    def train_model(self):
-        if len(self.memory) < self.train_start: #Do not train if not enough memory
-            return
-        batch_size = min(self.batch_size, len(self.memory)) #Train on at most as many samples as you have in memory
-        mini_batch = random.sample(self.memory, batch_size) #Uniformly sample the memory buffer
-        #Preallocate network and target network input matrices.
-        update_input = np.zeros((batch_size, self.state_size)) #batch_size by state_size two-dimensional array (not matrix!)
-        update_target = np.zeros((batch_size, self.state_size)) #Same as above, but used for the target network
-        action, reward, done = [], [], [] #Empty arrays that will grow dynamically
+    def compute_targets(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+        rewards: np.ndarray,
+        next_states: np.ndarray,
+        terminal: np.ndarray,
+    ) -> np.ndarray:
+        """Regression targets for a mini-batch (lines 8-10 of Algorithm 1).
 
-        for i in range(self.batch_size):
-            update_input[i] = mini_batch[i][0] #Allocate s(i) to the network input array from iteration i in the batch
-            action.append(mini_batch[i][1]) #Store a(i)
-            reward.append(mini_batch[i][2]) #Store r(i)
-            update_target[i] = mini_batch[i][3] #Allocate s'(i) for the target network array from iteration i in the batch
-            done.append(mini_batch[i][4])  #Store done(i)
+        Only the Q-value of the action taken changes, to ``r + discount * max_a' Q_target(s', a')``
+        or to ``r`` when ``s'`` is terminal. Hitting the time limit is *not* terminal (the pole is
+        still up), so those transitions keep bootstrapping.
+        """
+        targets = self.q_values(states)
+        next_q = np.asarray(self.target_model.predict_on_batch(next_states))
+        bootstrap = self.hp.discount_factor * next_q.max(axis=1) * (1.0 - terminal)
+        targets[np.arange(len(states)), actions] = rewards + bootstrap
+        return targets
 
-        target = self.model.predict(update_input) #Generate target values for training the inner loop network using the network model
-        target_val = self.target_model.predict(update_target) #Generate the target values for training the outer loop target network
-
-        #Q Learning: get maximum Q value at s' from target network
-
-        # TODO Insert your Q-learning code here
-        #Tip 1: Observe that the Q-values are stored in the variable target
-        #Tip 2: What is the Q-value of the action taken at the last state of the episode?
-
-        Y = np.max(target_val, axis=1) * self.discount_factor + reward
-
-        for i in range(self.batch_size): #For every batch
-
-            target[i][action[i]] = Y[i] if not done[i] else reward[i]
-        # ======== end to do ======
-
-        #Train the inner loop network
-        self.model.fit(update_input, target, batch_size=self.batch_size,
-                       epochs=1, verbose=0)
-        return
-    #Plots the score per episode as well as the maximum q value per episode, averaged over precollected states.
-    def plot_data(self, episodes, scores, max_q_mean):
-        pylab.figure(0)
-        pylab.plot(episodes, max_q_mean, 'b')
-        pylab.xlabel("Episodes")
-        pylab.ylabel("Average Q Value")
-        pylab.savefig("qvalues.png")
-
-        pylab.figure(1)
-        pylab.plot(episodes, scores, 'b')
-        pylab.xlabel("Episodes")
-        pylab.ylabel("Score")
-        pylab.savefig("scores.png")
-
-    def plot_score(self, episodes, scores, label=None):
-        pylab.figure('score')
-        pylab.plot(episodes, scores, label=label)
-        pylab.xlabel("Episodes")
-        pylab.ylabel("Score")
+    def train_model(self) -> float | None:
+        """One gradient step on a uniformly sampled mini-batch (lines 6-12). Returns the loss."""
+        if len(self.memory) < self.hp.train_start:
+            return None
+        idx = self.rng.choice(len(self.memory), size=self.hp.batch_size, replace=False)
+        batch = [self.memory[i] for i in idx]
+        states, actions, rewards, next_states, terminal = (
+            np.array(x) for x in zip(*batch, strict=True)
+        )
+        targets = self.compute_targets(states, actions, rewards, next_states, terminal)
+        return float(self.model.train_on_batch(states, targets))
 
 
-    def plot_max_q_mean(self, episodes, max_q_mean, label=None):
-        pylab.figure('max_q')
-        pylab.plot(episodes, max_q_mean, label=label)
-        pylab.xlabel("Episodes")
-        pylab.ylabel("Average Q Value")
+@dataclass
+class TrainingLog:
+    label: str
+    scores: list[float] = field(default_factory=list)
+    max_q_mean: list[float] = field(default_factory=list)  # mean over test states of max_a Q
+    solved_at: int | None = None  # last episode of the first 100-episode window averaging >= 195
 
 
+def collect_test_states(env: gym.Env, n_states: int, seed: int | None = None) -> np.ndarray:
+    """States visited by a uniformly random policy, used to track the learned Q-values."""
+    env.action_space.seed(seed)
+    states = []
+    state, _ = env.reset(seed=seed)
+    while len(states) < n_states:
+        states.append(state)
+        state, _, terminated, truncated, _ = env.step(env.action_space.sample())
+        if terminated or truncated:
+            state, _ = env.reset()
+    return np.array(states)
 
-    def save_max_q_mean(self):
-        pylab.figure('max_q')
-        pylab.legend()
-        pylab.savefig("max_q_network_search.png")
 
-
-    def save_score(self):
-        pylab.figure('score')
-        pylab.legend()
-        pylab.savefig("score_network_search.png")
-
-def runner():
-    for e in range(EPISODES):
-        done = False
-        score = 0
-        state = env.reset()  # Initialize/reset the environment
-        state = np.reshape(state, [1,
-                                   state_size])  # Reshape state so that to a 1 by state_size two-dimensional array ie. [x_1,x_2] to [[x_1,x_2]]
-        # Compute Q values for plotting
-        tmp = agent.model.predict(test_states)
-        max_q[e][:] = np.max(tmp, axis=1)
-        max_q_mean[e] = np.mean(max_q[e][:])
-
-        while not done:  # time step
-            if agent.render:
-                env.render()  # Show cartpole animation
-
-            # Get action for the current state and go one step in environment
+def train(
+    env: gym.Env,
+    agent: DQNAgent,
+    episodes: int,
+    test_states: np.ndarray,
+    *,
+    label: str = "",
+    check_solve: bool = True,
+    seed: int | None = None,
+) -> TrainingLog:
+    """Run DQN for up to ``episodes`` episodes (Algorithm 1). Stops early once solved if asked."""
+    log = TrainingLog(label)
+    for episode in range(episodes):
+        state, _ = env.reset(seed=seed if episode == 0 else None)
+        log.max_q_mean.append(float(agent.q_values(test_states).max(axis=1).mean()))
+        score, done = 0.0, False
+        while not done:
             action = agent.get_action(state)
-            next_state, reward, done, info = env.step(action)
-            next_state = np.reshape(next_state, [1, state_size])  # Reshape next_state similarly to state
-
-            # Save sample <s, a, r, s'> to the replay memory
-            agent.append_sample(state, action, reward, next_state, done)
-            # Training step
+            next_state, reward, terminated, truncated, _ = env.step(action)
+            agent.append_sample(state, action, float(reward), next_state, terminated)
             agent.train_model()
-            score += reward  # Store episodic reward
-            state = next_state  # Propagate state
+            score += float(reward)
+            state = next_state
+            done = terminated or truncated
 
-            if done:
-                # At the end of very episode, update the target network
-                if e % agent.target_update_frequency == 0:
-                    agent.update_target_model()
-                # Plot the play time for every episode
-                scores.append(score)
-                episodes.append(e)
+        if episode % agent.hp.target_update_frequency == 0:
+            agent.update_target_model()
+        log.scores.append(score)
+        average = float(np.mean(log.scores[-SOLVED_WINDOW:]))
+        print(
+            f"[{label}] episode {episode:4d}  score {score:5.0f}  avg(100) {average:6.1f}  "
+            f"mean max-Q {log.max_q_mean[-1]:7.2f}  memory {len(agent.memory)}"
+        )
+        if log.solved_at is None and len(log.scores) >= SOLVED_WINDOW and average >= SOLVED_SCORE:
+            log.solved_at = episode
+            print(
+                f"[{label}] solved: average {average:.1f} over episodes "
+                f"{episode - SOLVED_WINDOW + 1}-{episode}"
+            )
+            if check_solve:
+                break
+    return log
 
-                print("episode:", e, "  score:", score, " q_value:", max_q_mean[e], "  memory length:",
-                      len(agent.memory))
 
-                # if the mean of scores of last 100 episodes is bigger than 195
-                # stop training
-                if agent.check_solve:
-                    if np.mean(scores[-min(100, len(scores)):]) >= 195:
-                        print("solved after", e - 100, "episodes")
-                        # agent.plot_data(episodes,scores,max_q_mean[:e+1])
-                        # sys.exit()
-                        agent.plot_score(episodes, scores, label=label)
-                        agent.plot_max_q_mean(episodes, max_q_mean[:e+1], label=label)
-                        return
+def plot_logs(logs: list[TrainingLog], out_dir: Path, prefix: str = "dqn") -> list[Path]:
+    """Score and mean max-Q per episode for every trained configuration."""
+    import matplotlib.pyplot as plt
 
-    agent.plot_score(episodes, scores, label = label )
-    agent.plot_max_q_mean(episodes, max_q_mean, label = label )
+    paths = []
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for log in logs:
+        episodes = np.arange(len(log.scores))
+        (line,) = ax.plot(episodes, log.scores, alpha=0.3, lw=0.8)
+        window = min(SOLVED_WINDOW, len(log.scores))
+        smooth = np.convolve(log.scores, np.ones(window) / window, mode="valid")
+        suffix = f" (solved at episode {log.solved_at})" if log.solved_at is not None else ""
+        ax.plot(episodes[window - 1 :], smooth, color=line.get_color(), label=log.label + suffix)
+    ax.axhline(SOLVED_SCORE, color="black", ls="--", lw=1)
+    ax.set_xlabel("episode")
+    ax.set_ylabel("score (faint) / 100-episode average")
+    ax.set_title("DQN on CartPole")
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.4)
+    fig.tight_layout()
+    paths.append(out_dir / f"{prefix}_scores.png")
+    fig.savefig(paths[-1], dpi=120)
+    plt.close(fig)
 
-if __name__ == "__main__":
-    #For CartPole-v0, maximum episode length is 200
-    env = gym.make('CartPole-v0') #Generate Cartpole-v0 environment object from the gym library
-    #Get state and action sizes from the environment
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for log in logs:
+        ax.plot(log.max_q_mean, label=log.label)
+    ax.set_xlabel("episode")
+    ax.set_ylabel(r"mean over test states of $\max_a Q(s, a)$")
+    ax.set_title("Learned Q-values")
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.4)
+    fig.tight_layout()
+    paths.append(out_dir / f"{prefix}_q_values.png")
+    fig.savefig(paths[-1], dpi=120)
+    plt.close(fig)
+    return paths
+
+
+def main(argv: list[str] | None = None) -> None:
+    defaults = Hyperparameters()
+    parser = argparse.ArgumentParser(
+        description="Train a DQN agent on CartPole.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--hidden",
+        type=int,
+        nargs="+",
+        action="append",
+        metavar="UNITS",
+        help="hidden layer sizes of one network; repeat the flag to compare several networks "
+        f"(default: {' '.join(map(str, defaults.hidden_layers))})",
+    )
+    parser.add_argument("--episodes", type=int, default=1000)
+    parser.add_argument("--discount", type=float, default=defaults.discount_factor)
+    parser.add_argument("--learning-rate", type=float, default=defaults.learning_rate)
+    parser.add_argument("--memory-size", type=int, default=defaults.memory_size)
+    parser.add_argument(
+        "--target-update",
+        type=int,
+        default=defaults.target_update_frequency,
+        help="episodes between target-network updates",
+    )
+    parser.add_argument(
+        "--no-check-solve",
+        dest="check_solve",
+        action="store_false",
+        help="keep training after the solved criterion is met",
+    )
+    parser.add_argument("--env", default="CartPole-v0", help="Gymnasium environment id")
+    parser.add_argument("--test-states", type=int, default=10_000)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--render", action="store_true", help="show the cart-pole animation")
+    parser.add_argument("--prefix", default="dqn", help="file-name prefix of the figures")
+    parser.add_argument("--out", type=Path, default=Path(__file__).parent / "figures")
+    args = parser.parse_args(argv)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    topologies = args.hidden or [list(defaults.hidden_layers)]
+    env = gym.make(args.env, render_mode="human" if args.render else None)
     state_size = env.observation_space.shape[0]
     action_size = env.action_space.n
+    test_states = collect_test_states(env, args.test_states, seed=args.seed)
+
+    logs = []
+    for topology in topologies:
+        label = "x".join(map(str, topology))
+        keras.utils.set_random_seed(args.seed)  # same initial conditions for every network
+        hp = Hyperparameters(
+            hidden_layers=tuple(topology),
+            discount_factor=args.discount,
+            learning_rate=args.learning_rate,
+            memory_size=args.memory_size,
+            target_update_frequency=args.target_update,
+        )
+        print(f"=== network {label}: {hp}")
+        agent = DQNAgent(state_size, action_size, hp, seed=args.seed)
+        agent.model.summary()
+        logs.append(
+            train(
+                env,
+                agent,
+                args.episodes,
+                test_states,
+                label=label,
+                check_solve=args.check_solve,
+                seed=args.seed,
+            )
+        )
+    env.close()
+
+    for path in plot_logs(logs, args.out, args.prefix):
+        print(f"saved {path}")
 
 
-    for topo in TEST_TOPO:
-        label = 'x'.join([str(t) for t in topo])
-        print('current configuration', label)
-        # Create agent, see the DQNAgent __init__ method for details
-        agent = DQNAgent(state_size, action_size, topo)
-
-        # Collect test states for plotting Q values using uniform random policy
-        test_states = np.zeros((agent.test_state_no, state_size))
-        max_q = np.zeros((EPISODES, agent.test_state_no))
-        max_q_mean = np.zeros((EPISODES,1))
-
-        done = True
-        for i in range(agent.test_state_no):
-            if done:
-                done = False
-                state = env.reset()
-                state = np.reshape(state, [1, state_size])
-                test_states[i] = state
-            else:
-                action = random.randrange(action_size)
-                next_state, reward, done, info = env.step(action)
-                next_state = np.reshape(next_state, [1, state_size])
-                test_states[i] = state
-                state = next_state
-
-        scores, episodes = [], [] #Create dynamically growing score and episode counters
-        #runner()
-
-        for e in range(EPISODES):
-            done = False
-            score = 0
-            state = env.reset()  # Initialize/reset the environment
-            state = np.reshape(state, [1,
-                                       state_size])  # Reshape state so that to a 1 by state_size two-dimensional array ie. [x_1,x_2] to [[x_1,x_2]]
-            # Compute Q values for plotting
-            tmp = agent.model.predict(test_states)
-            max_q[e][:] = np.max(tmp, axis=1)
-            max_q_mean[e] = np.mean(max_q[e][:])
-
-            while not done:  # time step
-                if agent.render:
-                    env.render()  # Show cartpole animation
-
-                # Get action for the current state and go one step in environment
-                action = agent.get_action(state)
-                next_state, reward, done, info = env.step(action)
-                next_state = np.reshape(next_state, [1, state_size])  # Reshape next_state similarly to state
-
-                # Save sample <s, a, r, s'> to the replay memory
-                agent.append_sample(state, action, reward, next_state, done)
-                # Training step
-                agent.train_model()
-                score += reward  # Store episodic reward
-                state = next_state  # Propagate state
-
-                if done:
-                    # At the end of very episode, update the target network
-                    if e % agent.target_update_frequency == 0:
-                        agent.update_target_model()
-                    # Plot the play time for every episode
-                    scores.append(score)
-                    episodes.append(e)
-
-                    print("episode:", e, "  score:", score, " q_value:", max_q_mean[e], "  memory length:",
-                          len(agent.memory))
-
-                    # if the mean of scores of last 100 episodes is bigger than 195
-                    # stop training
-                    if agent.check_solve:
-                        if np.mean(scores[-min(100, len(scores)):]) >= 195:
-                            print("solved after", e - 100, "episodes")
-                            # agent.plot_data(episodes,scores,max_q_mean[:e+1])
-                            # sys.exit()
-                            agent.plot_score(episodes, scores, label=label)
-                            agent.plot_max_q_mean(episodes, max_q_mean[:e + 1], label=label)
-                            sys.exit()
-
-
-        agent.plot_score(episodes, scores, label=label)
-        agent.plot_max_q_mean(episodes, max_q_mean, label=label)
-        #agent.plot_data(episodes,scores,max_q_mean)
-
-    agent.save_max_q_mean()
-    agent.save_score()
-    pylab.show()
+if __name__ == "__main__":
+    main()

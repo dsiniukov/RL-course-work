@@ -1,0 +1,25 @@
+# Tool configuration only: the labs are stand-alone scripts, not an installable package.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["Lab1", "Lab2/cartpole"]
+addopts = "-ra"
+filterwarnings = [
+    # Gymnasium deprecates CartPole-v0, but it is the version the lab is defined on.
+    "ignore:.*CartPole-v0 is out of date:DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "problem1_minotaur_maze",
+    "problem2_robbing_banks",
+    "problem3_bank_robbing_reloaded",
+    "cartpole_dqn",
+]

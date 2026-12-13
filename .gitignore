@@ -1,3 +1,17 @@
-.ipynb_checkpoints
+# Editors / OS
 .idea/
+.vscode/
 .DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints
+
+# Model checkpoints
+*.keras
+*.h5

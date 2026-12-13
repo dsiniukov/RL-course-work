@@ -1,8 +1,6 @@
-tensorflow
-numpy
-
-gym
-
-keras
-
-matplotlib
+# Lab 2 (Deep Q-Network). Keras 3 runs on TensorFlow by default (set KERAS_BACKEND to switch).
+numpy>=1.24
+matplotlib>=3.7
+gymnasium>=1.0
+keras>=3.0
+tensorflow>=2.16

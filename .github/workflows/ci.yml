@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check .
+      - run: ruff format --check .
+
+  lab1:
+    name: Lab 1 tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: pytest tests --ignore=tests/test_cartpole_dqn.py
+      - name: Run the Lab 1 scripts (short Q-learning/SARSA runs)
+        env:
+          MPLBACKEND: Agg
+        run: |
+          python Lab1/problem1_minotaur_maze.py --out /tmp/figures
+          python Lab1/problem2_robbing_banks.py --out /tmp/figures
+          python Lab1/problem3_bank_robbing_reloaded.py --q-steps 200000 --sarsa-steps 100000 --out /tmp/figures
+
+  lab2:
+    name: Lab 2 smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r Lab2/cartpole/requirements.txt pytest
+      - run: pytest tests/test_cartpole_dqn.py
